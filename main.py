@@ -83,6 +83,10 @@ def init_db():
                 c.execute("INSERT OR IGNORE INTO group_settings (group_name, chat_id) VALUES (?, ?)", (g_name, int(g_id)))
         conn.commit()
 
+def normalize_phone(phone_str):
+    digits = "".join(filter(str.isdigit, str(phone_str)))
+    return digits[-9:] if len(digits) >= 9 else digits
+
 def get_group_chat_id(group_name):
     with sqlite3.connect("database.db") as conn:
         c = conn.cursor()
@@ -188,6 +192,7 @@ def get_chat_id(message):
 def cancel_action(message):
     uid = message.from_user.id
     user_states.pop(uid, None)
+    user_data.pop(uid, None)
     is_active, is_admin = db_check_user(uid)
     if is_admin:
         bot.send_message(uid, "🏠 Bekor qilindi. Admin Panel:", reply_markup=admin_menu())
@@ -308,12 +313,9 @@ def export_report_handler(call):
 
         file_path = f"/tmp/{base_name}.{fmt}"
 
-        # 1. EXCEL FORMAT
         if fmt == "xlsx":
             with pd.ExcelWriter(file_path, engine='openpyxl') as writer:
                 df.to_excel(writer, sheet_name='Hisobot', index=False)
-
-        # 2. WORD FORMAT (.docx)
         elif fmt == "docx":
             doc = Document()
             doc.add_heading(title, level=1)
@@ -327,8 +329,6 @@ def export_report_handler(call):
                 for i, val in enumerate(row):
                     row_cells[i].text = str(val)
             doc.save(file_path)
-
-        # 3. PDF FORMAT (.pdf)
         elif fmt == "pdf":
             pdf = FPDF(orientation="L", unit="mm", format="A4")
             pdf.add_page()
@@ -445,15 +445,45 @@ def reg_3(message):
     if not message.contact and message.text == "❌ Bekor qilish":
         return cancel_action(message)
     phone = message.contact.phone_number if message.contact else message.text.strip()
-    user_data[uid]["phone"] = phone
-    user_states[uid] = "reg_receipt"
-    
+    norm_p = normalize_phone(phone)
+
+    # Agar admin o'quvchini oldindan qo'lda (botsiz) kiritgan bo'lsa, avtomatik bog'lash:
     with sqlite3.connect("database.db") as conn:
         c = conn.cursor()
+        c.execute("SELECT user_id, full_name, group_name, paid_until, missed_hw FROM users WHERE is_active = 1 AND is_admin = 0 AND user_id < 0")
+        manual_rows = c.fetchall()
+        matched_manual = None
+        for m_uid, m_name, m_grp, m_paid, m_missed in manual_rows:
+            c.execute("SELECT phone FROM users WHERE user_id = ?", (m_uid,))
+            m_phone_row = c.fetchone()
+            if m_phone_row and norm_p and normalize_phone(m_phone_row[0]) == norm_p:
+                matched_manual = (m_uid, m_name, m_grp, m_paid, m_missed)
+                break
+
+        if matched_manual:
+            m_uid, m_name, m_grp, m_paid, m_missed = matched_manual
+            c.execute("DELETE FROM users WHERE user_id = ?", (m_uid,))
+            c.execute("""
+                INSERT OR REPLACE INTO users (user_id, full_name, phone, group_name, paid_until, missed_hw, is_active, is_admin)
+                VALUES (?, ?, ?, ?, ?, ?, 1, 0)
+            """, (uid, m_name, phone, m_grp, m_paid, m_missed))
+            c.execute("UPDATE written_works SET user_id = ? WHERE user_id = ?", (uid, m_uid))
+            c.execute("UPDATE attendance SET user_id = ? WHERE user_id = ?", (uid, m_uid))
+            conn.commit()
+            user_states.pop(uid, None)
+            user_data.pop(uid, None)
+            return bot.send_message(
+                uid,
+                f"✅ <b>Siz allaqachon admin tomonidan ro'yxatga olingansiz!</b>\n\n👤 F.I.Sh: <b>{m_name}</b>\n👥 Guruh: <b>{m_grp}</b>\n⏳ Muddat: <b>{m_paid}</b>",
+                reply_markup=student_menu()
+            )
+
         c.execute("INSERT OR REPLACE INTO users (user_id, full_name, phone, is_active, is_admin) VALUES (?, ?, ?, 0, 0)",
                   (uid, user_data[uid]["full_name"], phone))
         conn.commit()
-        
+
+    user_data[uid]["phone"] = phone
+    user_states[uid] = "reg_receipt"
     bot.send_message(uid, f"💳 To'lov uchun karta: <code>{KARTA_RAQAM}</code>\n👤 Karta egasi: <b>{KARTA_EGASI}</b>\n\n📸 To'lov chekini yuboring:", reply_markup=cancel_kb())
 
 @bot.message_handler(chat_types=["private"], content_types=['photo'], func=lambda m: user_states.get(m.from_user.id) == "reg_receipt")
@@ -487,9 +517,9 @@ def pay_decision(call):
     if action == "ok":
         kb = InlineKeyboardMarkup(row_width=1)
         kb.add(
-            InlineKeyboardButton("4️⃣ 4-Guruh", callback_data=f"setgrp_{target_id}_4-Guruh"),
-            InlineKeyboardButton("5️⃣ 5-Guruh", callback_data=f"setgrp_{target_id}_5-Guruh"),
-            InlineKeyboardButton("6️⃣ 6-Guruh", callback_data=f"setgrp_{target_id}_6-Guruh"),
+            InlineKeyboardButton("4️⃣ 4-Guruh", callback_data=f"pickgrp_{target_id}_4-Guruh"),
+            InlineKeyboardButton("5️⃣ 5-Guruh", callback_data=f"pickgrp_{target_id}_5-Guruh"),
+            InlineKeyboardButton("6️⃣ 6-Guruh", callback_data=f"pickgrp_{target_id}_6-Guruh"),
             InlineKeyboardButton("❌ Bekor qilish", callback_data=f"pay_no_{target_id}")
         )
         try:
@@ -507,35 +537,57 @@ def pay_decision(call):
             pass
     bot.answer_callback_query(call.id)
 
+@bot.callback_query_handler(func=lambda call: call.data.startswith("pickgrp_"))
+def pick_invite_mode(call):
+    parts = call.data.split("_")
+    target_id = int(parts[1])
+    group_name = parts[2]
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton("🔗 Havola bilan tasdiqlash", callback_data=f"setgrp_{target_id}_{group_name}_link"),
+        InlineKeyboardButton("☑️ Havolasiz tasdiqlash (guruhda bor)", callback_data=f"setgrp_{target_id}_{group_name}_nolink"),
+        InlineKeyboardButton("⬅️ Orqaga", callback_data=f"pay_ok_{target_id}")
+    )
+    try:
+        bot.edit_message_reply_markup(chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb)
+    except Exception:
+        bot.send_message(call.message.chat.id, f"<b>{group_name}</b> uchun tasdiqlash turini tanlang:", reply_markup=kb)
+    bot.answer_callback_query(call.id)
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith("setgrp_"))
 def finalize_payment(call):
     parts = call.data.split("_")
     target_id = int(parts[1])
     group_name = parts[2]
+    mode = parts[3] if len(parts) > 3 else "link"
     expiry_date = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
     target_chat_id = get_group_chat_id(group_name)
 
     invite_link = ""
     admin_status_note = ""
-    
-    if not target_chat_id:
-        invite_link = f"\n⚠️ Admin bilan bog'laning: {ADMIN_LICHKA}"
-        admin_status_note = f"⚠️ <b>Diqqat:</b> <code>{group_name}</code> ID kiritilmagan!"
+
+    if mode == "nolink":
+        invite_link = "\n✅ Siz allaqachon guruhga qo'shilgansiz."
+        admin_status_note = "☑️ Havolasiz tasdiqlandi (faqat bazaga qo'shildi)."
     else:
-        try:
-            bot.unban_chat_member(target_chat_id, target_id, only_if_banned=True)
-            expire_unix = int(time.time()) + 86400
-            invite = bot.create_chat_invite_link(
-                chat_id=target_chat_id, 
-                name=f"{group_name}_{target_id}", 
-                expire_date=expire_unix,
-                member_limit=1
-            )
-            invite_link = f"\n🔗 <b>Kirish havolasi:</b>\n{invite.invite_link}"
-            admin_status_note = "✅ Havola yaratildi va yuborildi."
-        except Exception as e:
+        if not target_chat_id:
             invite_link = f"\n⚠️ Admin bilan bog'laning: {ADMIN_LICHKA}"
-            admin_status_note = f"⚠️ <b>Xato:</b> {e}"
+            admin_status_note = f"⚠️ <b>Diqqat:</b> <code>{group_name}</code> ID kiritilmagan!"
+        else:
+            try:
+                bot.unban_chat_member(target_chat_id, target_id, only_if_banned=True)
+                expire_unix = int(time.time()) + 86400
+                invite = bot.create_chat_invite_link(
+                    chat_id=target_chat_id, 
+                    name=f"{group_name}_{target_id}", 
+                    expire_date=expire_unix,
+                    member_limit=1
+                )
+                invite_link = f"\n🔗 <b>Kirish havolasi:</b>\n{invite.invite_link}"
+                admin_status_note = "🔗 Bir martalik havola yaratildi va yuborildi."
+            except Exception as e:
+                invite_link = f"\n⚠️ Admin bilan bog'laning: {ADMIN_LICHKA}"
+                admin_status_note = f"⚠️ <b>Xato:</b> {e}"
 
     with sqlite3.connect("database.db") as conn:
         c = conn.cursor()
@@ -587,7 +639,7 @@ def trigger_attendance(call):
     
     with sqlite3.connect("database.db") as conn:
         c = conn.cursor()
-        c.execute("SELECT user_id FROM users WHERE group_name = ? AND is_active = 1 AND is_admin = 0", (group_name,))
+        c.execute("SELECT user_id FROM users WHERE group_name = ? AND is_active = 1 AND is_admin = 0 AND user_id > 0", (group_name,))
         students = c.fetchall()
 
     kb = InlineKeyboardMarkup()
@@ -602,7 +654,7 @@ def trigger_attendance(call):
             pass
 
     try:
-        bot.edit_message_text(f"✅ <b>{group_name}</b> uchun davomat ochildi! ({count} ta o'quvchi).", chat_id=call.message.chat.id, message_id=call.message.message_id)
+        bot.edit_message_text(f"✅ <b>{group_name}</b> uchun davomat ochildi! ({count} ta bot foydalanuvchisiga yuborildi).", chat_id=call.message.chat.id, message_id=call.message.message_id)
     except Exception:
         pass
     bot.answer_callback_query(call.id)
@@ -695,17 +747,18 @@ def process_new_hw(call):
         violators = c.fetchall()
         
         for uid, name in violators:
-            if target_chat_id:
+            if target_chat_id and uid > 0:
                 try:
                     bot.unban_chat_member(target_chat_id, uid)
                 except Exception:
                     pass
             c.execute("UPDATE users SET is_active = 0, missed_hw = 0 WHERE user_id = ?", (uid,))
             kicked_users.append(name)
-            try:
-                bot.send_message(uid, "🚫 <b>Siz guruhdan chetlatildingiz!</b> (5 ta vazifa qoldirildi).")
-            except Exception:
-                pass
+            if uid > 0:
+                try:
+                    bot.send_message(uid, "🚫 <b>Siz guruhdan chetlatildingiz!</b> (5 ta vazifa qoldirildi).")
+                except Exception:
+                    pass
         conn.commit()
 
     kicked_text = "\n\n🚫 5 ta vazifa uchun chiqarildi:\n" + "\n".join([f"• {n}" for n in kicked_users]) if kicked_users else ""
@@ -766,10 +819,11 @@ def rate_work(call):
         bot.edit_message_caption(f"✅ Baholandi: <b>{score} ball</b>", chat_id=call.message.chat.id, message_id=call.message.message_id)
     except Exception:
         pass
-    try:
-        bot.send_message(student_id, f"🎉 <b>Bahoyingiz:</b> <b>{score} ball</b>")
-    except Exception:
-        pass
+    if student_id > 0:
+        try:
+            bot.send_message(student_id, f"🎉 <b>Bahoyingiz:</b> <b>{score} ball</b>")
+        except Exception:
+            pass
     bot.answer_callback_query(call.id)
 
 # ================= SHAXSIY KABINET =================
@@ -788,7 +842,7 @@ def profile(message):
     text = (f"👤 <b>SHAXSIY KABINET</b>\n\n👤 F.I.Sh: {user_info[0]}\n📞 Tel: {user_info[1]}\n👥 Guruh: {user_info[2]}\n⏳ To'lov muddati: <b>{user_info[3] or 'Muddatsiz'}</b>\n⚠️ Qarz vazifalar: <b>{user_info[4]} / 5 ta</b>\n\n📊 Tekshirilgan: {stats[0]} ta\n📈 O'rtacha ball: {avg_score}")
     bot.send_message(uid, text)
 
-# ================= ADMINLAR RO'YXATI =================
+# ================= ADMIN: O'QUVCHILAR RO'YXATI VA BOTSIZ QO'SHISH =================
 @bot.message_handler(chat_types=["private"], func=lambda m: m.text == "👥 O'quvchilar ro'yxati")
 def admin_users(message):
     _, is_admin = db_check_user(message.from_user.id)
@@ -796,12 +850,103 @@ def admin_users(message):
         return
     with sqlite3.connect("database.db") as conn:
         c = conn.cursor()
-        c.execute("SELECT full_name, group_name, paid_until, missed_hw, is_active FROM users WHERE is_admin = 0")
+        c.execute("SELECT user_id, full_name, group_name, paid_until, missed_hw, is_active FROM users WHERE is_admin = 0")
         users = c.fetchall()
+
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton("➕ O'quvchi qo'shish (havolasiz / botsiz)", callback_data="add_manual_student"))
+
     if not users:
-        return bot.send_message(message.chat.id, "O'quvchilar yo'q.")
-    lines = [f"• <b>{u[0]}</b> | {u[1]} | Muddat: {u[2]} | Qarz: {u[3]} | {'✅ Aktiv' if u[4] else '❌ Nofaol'}" for u in users]
-    bot.send_message(message.chat.id, "👥 <b>O'quvchilar:</b>\n\n" + "\n".join(lines))
+        return bot.send_message(message.chat.id, "O'quvchilar yo'q.", reply_markup=kb)
+
+    lines = []
+    for u in users:
+        tag = "🤖" if u[0] > 0 else "📝"
+        status = "✅ Aktiv" if u[5] else "❌ Nofaol"
+        lines.append(f"{tag} <b>{u[1]}</b> | {u[2]} | Muddat: {u[3]} | Qarz: {u[4]} | {status}")
+
+    bot.send_message(
+        message.chat.id,
+        "👥 <b>O'quvchilar ro'yxati:</b>\n<i>(🤖 — bot orqali, 📝 — qo'lda qo'shilgan)</i>\n\n" + "\n".join(lines),
+        reply_markup=kb
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data == "add_manual_student")
+def manual_add_step1(call):
+    _, is_admin = db_check_user(call.from_user.id)
+    if not is_admin:
+        return
+    uid = call.from_user.id
+    user_states[uid] = "manual_add_name"
+    user_data[uid] = {}
+    bot.send_message(
+        call.message.chat.id,
+        "📝 <b>Yangi o'quvchini qo'lda qo'shish</b>\n\nO'quvchining <b>Ism va Familiyasini</b> kiriting:",
+        reply_markup=cancel_kb()
+    )
+    bot.answer_callback_query(call.id)
+
+@bot.message_handler(chat_types=["private"], content_types=['text'], func=lambda m: user_states.get(m.from_user.id) == "manual_add_name")
+def manual_add_step2(message):
+    uid = message.from_user.id
+    user_data[uid]["full_name"] = message.text.strip()
+    user_states[uid] = "manual_add_phone"
+    bot.send_message(
+        uid,
+        "📱 O'quvchining <b>telefon raqamini</b> kiriting (masalan: <code>917249083</code>):\n<i>(Keyinchalik o'quvchi botga kirsa, shu raqam orqali avtomatik taniladi)</i>",
+        reply_markup=cancel_kb()
+    )
+
+@bot.message_handler(chat_types=["private"], content_types=['text'], func=lambda m: user_states.get(m.from_user.id) == "manual_add_phone")
+def manual_add_step3(message):
+    uid = message.from_user.id
+    user_data[uid]["phone"] = message.text.strip()
+    user_states[uid] = "manual_add_group"
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton("4️⃣ 4-Guruh", callback_data="mansave_4-Guruh"),
+        InlineKeyboardButton("5️⃣ 5-Guruh", callback_data="mansave_5-Guruh"),
+        InlineKeyboardButton("6️⃣ 6-Guruh", callback_data="mansave_6-Guruh")
+    )
+    bot.send_message(uid, "👥 O'quvchini qaysi guruhga biriktiramiz? <i>(Havola yuborilmaydi)</i>", reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("mansave_"))
+def manual_add_finish(call):
+    uid = call.from_user.id
+    if uid not in user_data or "full_name" not in user_data[uid]:
+        bot.answer_callback_query(call.id, "⚠️ Ma'lumot topilmadi, qaytadan urining.")
+        return
+
+    group_name = call.data.split("_")[1]
+    full_name = user_data[uid]["full_name"]
+    phone = user_data[uid].get("phone", "")
+    expiry_date = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
+
+    with sqlite3.connect("database.db") as conn:
+        c = conn.cursor()
+        c.execute("SELECT MIN(user_id) FROM users WHERE user_id < 0")
+        min_id = c.fetchone()[0]
+        manual_uid = (min_id - 1) if min_id is not None else -1
+
+        c.execute("""
+            INSERT INTO users (user_id, full_name, phone, group_name, paid_until, missed_hw, is_active, is_admin)
+            VALUES (?, ?, ?, ?, ?, 0, 1, 0)
+        """, (manual_uid, full_name, phone, group_name, expiry_date))
+        conn.commit()
+
+    user_states.pop(uid, None)
+    user_data.pop(uid, None)
+
+    try:
+        bot.edit_message_text(
+            f"✅ <b>O'quvchi havolasiz bazaga qo'shildi!</b>\n\n👤 F.I.Sh: <b>{full_name}</b>\n📞 Telefon: <code>{phone}</code>\n👥 Guruh: <b>{group_name}</b>\n⏳ Muddat: <b>{expiry_date}</b>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id
+        )
+    except Exception:
+        pass
+    bot.send_message(uid, "🏠 Admin Panel:", reply_markup=admin_menu())
+    bot.answer_callback_query(call.id, "Saqlandi!")
 
 @bot.message_handler(chat_types=["private"], func=lambda m: m.text == "📢 Xabar yuborish")
 def broadcast_ask(message):
@@ -815,7 +960,7 @@ def broadcast_ask(message):
 def broadcast_send(message):
     with sqlite3.connect("database.db") as conn:
         c = conn.cursor()
-        c.execute("SELECT user_id FROM users")
+        c.execute("SELECT user_id FROM users WHERE user_id > 0")
         users = [r[0] for r in c.fetchall()]
     user_states.pop(message.from_user.id, None)
     sent = 0
@@ -843,23 +988,24 @@ def check_subscriptions():
                     days_left = (exp_date - curr_date).days
                     target_chat_id = get_group_chat_id(grp)
                     
-                    if 0 < days_left <= 3:
+                    if 0 < days_left <= 3 and uid > 0:
                         try:
                             bot.send_message(uid, f"⚠️ <b>Diqqat, {name}!</b> Obuna tugashiga <b>{days_left} kun</b> qoldi.")
                         except Exception:
                             pass
                     elif days_left <= 0:
-                        if target_chat_id:
+                        if target_chat_id and uid > 0:
                             try:
                                 bot.unban_chat_member(target_chat_id, uid)
                             except Exception:
                                 pass
                         c.execute("UPDATE users SET is_active = 0 WHERE user_id = ?", (uid,))
                         conn.commit()
-                        try:
-                            bot.send_message(uid, "🚫 <b>Obuna muddati tugadi.</b>", reply_markup=guest_menu())
-                        except Exception:
-                            pass
+                        if uid > 0:
+                            try:
+                                bot.send_message(uid, "🚫 <b>Obuna muddati tugadi.</b>", reply_markup=guest_menu())
+                            except Exception:
+                                pass
         except Exception as e:
             print(f"CRM xatosi: {e}")
         time.sleep(86400)
