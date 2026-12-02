@@ -80,7 +80,10 @@ def init_db():
         }
         for g_name, g_id in default_groups.items():
             if g_id:
-                c.execute("INSERT OR IGNORE INTO group_settings (group_name, chat_id) VALUES (?, ?)", (g_name, int(g_id)))
+                try:
+                    c.execute("INSERT OR IGNORE INTO group_settings (group_name, chat_id) VALUES (?, ?)", (g_name, int(g_id)))
+                except ValueError:
+                    pass
         conn.commit()
 
 def normalize_phone(phone_str):
@@ -92,12 +95,12 @@ def get_group_chat_id(group_name):
         c = conn.cursor()
         c.execute("SELECT chat_id FROM group_settings WHERE group_name = ?", (group_name,))
         row = c.fetchone()
-        return row[0] if row else None
+        return int(row[0]) if row and row[0] is not None else None
 
 def set_group_chat_id(group_name, chat_id):
     with sqlite3.connect("database.db") as conn:
         c = conn.cursor()
-        c.execute("INSERT OR REPLACE INTO group_settings (group_name, chat_id) VALUES (?, ?)", (group_name, chat_id))
+        c.execute("INSERT OR REPLACE INTO group_settings (group_name, chat_id) VALUES (?, ?)", (group_name, int(chat_id)))
         conn.commit()
 
 def db_check_user(user_id):
@@ -163,7 +166,7 @@ def start_cmd(message):
     else:
         text = (f"Assalomu alaykum!\n"
                 f"🧪 <b>A+ Kimyo</b> platformasiga xush kelibsiz.\n"
-                f"Kursga yozilish uchun davom eting:")
+                f"Kursga yozilish yoki faollashtirish uchun davom eting:")
         bot.send_message(uid, text, reply_markup=guest_menu())
 
 @bot.message_handler(chat_types=["private"], commands=['admin'])
@@ -447,16 +450,13 @@ def reg_3(message):
     phone = message.contact.phone_number if message.contact else message.text.strip()
     norm_p = normalize_phone(phone)
 
-    # Agar admin o'quvchini oldindan qo'lda (botsiz) kiritgan bo'lsa, avtomatik bog'lash:
     with sqlite3.connect("database.db") as conn:
         c = conn.cursor()
-        c.execute("SELECT user_id, full_name, group_name, paid_until, missed_hw FROM users WHERE is_active = 1 AND is_admin = 0 AND user_id < 0")
+        c.execute("SELECT user_id, full_name, phone, group_name, paid_until, missed_hw FROM users WHERE is_active = 1 AND is_admin = 0 AND user_id < 0")
         manual_rows = c.fetchall()
         matched_manual = None
-        for m_uid, m_name, m_grp, m_paid, m_missed in manual_rows:
-            c.execute("SELECT phone FROM users WHERE user_id = ?", (m_uid,))
-            m_phone_row = c.fetchone()
-            if m_phone_row and norm_p and normalize_phone(m_phone_row[0]) == norm_p:
+        for m_uid, m_name, m_phone, m_grp, m_paid, m_missed in manual_rows:
+            if m_phone and norm_p and normalize_phone(m_phone) == norm_p:
                 matched_manual = (m_uid, m_name, m_grp, m_paid, m_missed)
                 break
 
@@ -1017,8 +1017,11 @@ def index():
 def bot_polling():
     while True:
         try:
+            bot.remove_webhook()
+            print("Bot polling ishga tushdi...")
             bot.infinity_polling(none_stop=True, timeout=30)
-        except Exception:
+        except Exception as e:
+            print(f"Polling xatosi: {e}")
             time.sleep(5)
 
 def keep_alive():
